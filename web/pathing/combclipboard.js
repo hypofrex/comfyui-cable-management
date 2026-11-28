@@ -113,11 +113,11 @@ function augment(graph, serialisable) {
           { id: tin.id, parentId: parentPastes ? tin.parentId : undefined, pos: [tin.pos[0], tin.pos[1]], linkIds: ids },
           { id: tout.id, parentId: tin.id, pos: [tout.pos[0], tout.pos[1]], linkIds: ids }
         )
-        lanes.push({ full: { in: lane.in, out: lane.out } })
+        lanes.push({ full: { in: lane.in, out: lane.out }, ...(lane.name ? { name: lane.name } : {}) })
       } else if (srcPin) {
-        lanes.push({ float: 'src', ...srcPin })
+        lanes.push({ float: 'src', ...srcPin, ...(lane.name ? { name: lane.name } : {}) })
       } else if (tgtPin) {
-        lanes.push({ float: 'tgt', ...tgtPin })
+        lanes.push({ float: 'tgt', ...tgtPin, ...(lane.name ? { name: lane.name } : {}) })
       }
     }
     if (!lanes.length) continue
@@ -155,12 +155,13 @@ function rebuild(canvas, parsed, options, results) {
     if (!Array.isArray(entry?.lanes) || !Array.isArray(entry.in?.pos) || !Array.isArray(entry.out?.pos)) continue
     const lanes = []
     for (const l of entry.lanes) {
+      const nm = typeof l?.name === 'string' && l.name ? { name: l.name } : {}
       if (l?.full) {
         const nin = mapGet(results.reroutes, l.full.in)
         const nout = mapGet(results.reroutes, l.full.out)
         // validateLinks may have reaped a tooth whose links did not paste.
         if (nin && nout && graph.reroutes?.has?.(nin.id) && graph.reroutes?.has?.(nout.id)) {
-          lanes.push({ in: nin.id, out: nout.id })
+          lanes.push({ in: nin.id, out: nout.id, ...nm })
         }
       } else if (l?.float === 'src' || l?.float === 'tgt') {
         const n = mapGet(results.nodes, l.node)
@@ -171,7 +172,7 @@ function rebuild(canvas, parsed, options, results) {
         if (l.float === 'tgt' && slot.link != null) continue
         const terminus = n.connectFloatingReroute([0, 0], slot)
         const rIn = terminus && mintTooth(graph, terminus)
-        if (rIn) lanes.push({ in: rIn.id, out: terminus.id })
+        if (rIn) lanes.push({ in: rIn.id, out: terminus.id, ...nm })
       }
     }
     if (!lanes.length) continue
