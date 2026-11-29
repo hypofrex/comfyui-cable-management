@@ -1,7 +1,7 @@
 // Lane sort modal (#4, jscammie's re-ordering ask). One row per lane -- type
-// dot + resolved source label -- drag rows to reorder, Apply writes the order
-// into comb.lanes (both gates follow: lane order IS pin order), Cancel/close
-// discards.
+// dot + editable name (placeholder shows the derived source label) -- drag
+// rows to reorder, Apply writes the order and any names into comb.lanes (both
+// gates follow: lane order IS pin order), Cancel/close discards.
 //
 // The modal itself is COMFY'S: the Vue dialog store (the template picker's
 // showDialog) accepts a plain tag as `component`, so we get the real chrome
@@ -42,11 +42,20 @@ export function openSortModal(graph, comb) {
   const rows = comb.lanes.map((lane, i) => {
     const row = document.createElement('div')
     row.className = 'cablemanagement-sort-row'
+    const grip = document.createElement('span')
+    grip.className = 'cablemanagement-sort-grip'
+    grip.textContent = '⠿'
+    row.appendChild(grip)
     const dot = document.createElement('span')
     dot.className = 'cablemanagement-sort-dot'
     dot.style.background = typeColor(laneType(graph, lane))
     row.appendChild(dot)
-    row.appendChild(document.createTextNode(laneLabel(graph, lane)))
+    const name = document.createElement('input')
+    name.className = 'cablemanagement-sort-name'
+    name.type = 'text'
+    name.value = typeof lane.name === 'string' ? lane.name : ''
+    name.placeholder = laneLabel(graph, lane)
+    row.appendChild(name)
     row.__lane = comb.lanes[i]
     list.appendChild(row)
     return row
@@ -57,6 +66,8 @@ export function openSortModal(graph, comb) {
   // swaps it in the DOM immediately -- the DOM order IS the pending order.
   let drag = null
   list.addEventListener('pointerdown', (e) => {
+    // The name input fills the row, so dragging lives on the grip and dot.
+    if (!e.target.closest('.cablemanagement-sort-grip, .cablemanagement-sort-dot')) return
     const row = e.target.closest('.cablemanagement-sort-row')
     if (!row) return
     drag = row
@@ -101,13 +112,20 @@ export function openSortModal(graph, comb) {
   }
   cancel.addEventListener('click', close)
   apply.addEventListener('click', () => {
-    comb.lanes = [...list.children].map((row) => row.__lane).filter(Boolean)
+    comb.lanes = [...list.children].map((row) => {
+      const lane = row.__lane
+      if (!lane) return null
+      const v = row.querySelector('.cablemanagement-sort-name')?.value.trim()
+      if (v) lane.name = v
+      else delete lane.name
+      return lane
+    }).filter(Boolean)
     graph.setDirtyCanvas?.(true, true)
     close()
   })
 
   if (store) {
-    store.showDialog({ key: KEY, title: 'Sort lanes', component: 'div', props: { id: 'cablemanagement-sort-mount' } })
+    store.showDialog({ key: KEY, title: 'Lanes', component: 'div', props: { id: 'cablemanagement-sort-mount' } })
     // The mount renders on the dialog's next tick; poll briefly.
     const t0 = performance.now()
     const tryMount = () => {

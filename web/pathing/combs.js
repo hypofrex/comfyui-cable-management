@@ -127,11 +127,12 @@ export function combCrossing(sRid, eRid) {
 // teeth onto their pin slots, rebuild the index. A tooth the user is core-dragging
 // is exempt from the snap -- the drop decides whether it detaches or snaps back.
 // ---- lane labels (#4, precursor for sorting) -------------------------------------
-// What a lane is called: the label a user would read at the wire's SOURCE end.
-// Resolution order mirrors the drawing illusion -- the apparent source wins
-// (route/float claims on the teeth, or the owned-primitive host pair), so a
-// passthrough-fed lane is named after the host's input/widget row, not the true
-// upstream. Read live every pass: slot renames are silent property writes.
+// What a lane is called: a user-set `lane.name` wins; otherwise the label a
+// user would read at the wire's SOURCE end. Resolution order mirrors the
+// drawing illusion -- the apparent source wins (route/float claims on the
+// teeth, or the owned-primitive host pair), so a passthrough-fed lane is named
+// after the host's input/widget row, not the upstream. Read live every pass:
+// slot renames are silent property writes.
 const LABEL_FONT = '11px Arial'
 const LABEL_PAD = 8 // gap pin->text and text->header strip
 // The ribbon-side strip of an expanded gate is the COLLAPSED GATE BODY acting
@@ -145,6 +146,7 @@ function ctrlCx(gate, g) {
 const slotName = (s) => s?.label ?? s?.localized_name ?? s?.name ?? null
 
 export function laneLabel(graph, lane) {
+  if (typeof lane.name === 'string' && lane.name) return lane.name
   const nodeById = (id) => graph.getNodeById(id) ?? graph.getNodeById(Number(id))
   const apparent =
     routeSrc(graph, lane.in) ?? routeSrc(graph, lane.out) ??
