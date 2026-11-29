@@ -12,7 +12,7 @@
 // uses (dropOnNothing and dropOnNode instance wraps in pathing.js).
 import { activeGraph, nodeFromId, originOf } from "./graph.js";
 import { materialise, ownerOf, reapIfUnused } from "./primitive.js";
-import { recordProvenance, recordGateProvenance, settleCarriedLink } from "./reanchor.js";
+import { recordProvenance, recordGateProvenance, forgetProvenance, settleCarriedLink } from "./reanchor.js";
 import { stampFloats, unclaim } from "./routestore.js";
 import { stitchGates, isStitch } from "./stitch.js";
 import { invalidate, anchorOf } from "./ledger.js";
@@ -116,8 +116,13 @@ function gateInNear(graph, x, y, type) {
  * A SOURCE drag dropped on a ribbon gate's IN pin -- the direction core has no
  * gesture for at all ("ribbon input pins don't accept links", QA 2f). The pin
  * names a lane; the drop gives that lane the dragged output as its source:
- *   - lane carrying real links: their source is swapped (core connect replaces
- *     occupied inputs, afterRerouteId re-threads the same teeth);
+ *   - lane carrying real links: the wire riding the IN tooth is replaced IN
+ *     PLACE -- updateEndpoints swaps the link's origin and keeps the chain, so
+ *     both teeth, the ribbon, and the target end survive. (Connecting through
+ *     lane.out instead, as an earlier draft did, retires the in->out segment:
+ *     the new wire skips the IN pin and the ribbon dies.) A dragged type that
+ *     does not match what the lane carries never replaces: lane creation is
+ *     the "+" square's job alone;
  *   - source-dangling lane (float parked with a real target): the lane finally
  *     gets its source, and the parked float is retired;
  *   - source-HANGING lane (float pulled from a pin, no target yet -- how a
@@ -157,22 +162,42 @@ export function handleGateInDrop(app, lc, event, viaReroute) {
   const { outR, targets, parked, hanging } = laneEnds(graph, lane);
   if (!outR) return false;
   if (!targets.length && !hanging.length) return false;
+  // The wire riding the IN tooth, if any: the lane's real source. Its link
+  // enters the in-tooth (linkIds) even though parentId names the last tooth.
+  const inR = graph.reroutes?.get?.(lane.in);
+  const fed = [];
+  for (const lid of inR?.linkIds ?? []) {
+    const l = graph.getLink ? graph.getLink(lid) : graph._links?.get?.(lid);
+    if (l && nodeFromId(graph, l.origin_id)?.outputs?.[l.origin_slot]) fed.push(l);
+  }
 
   const pin = pendingPin?.() ?? null; // the pass-through pin this drag was pulled from, if any
   let did = false;
   let hung = null; // the replacement float, when the hanging path ran
+  const replaced = []; // fed links re-sourced in place (the link id survives)
   for (const rl of lc.renderLinks) {
     if (rl.toType !== "input") continue;
     const srcNode = rl.node;
     const srcIdx = srcNode?.outputs?.indexOf?.(rl.fromSlot);
     if (srcNode == null || srcIdx == null || srcIdx < 0) continue;
     let rlDid = false;
-    for (const t of targets) {
-      if (!typeMatch(rl.fromSlot?.type, t.node.inputs[t.slot]?.type)) continue;
-      const link = srcNode.connect(srcIdx, t.node, t.slot, lane.out);
-      if (link) {
+    if (fed.length) {
+      // Occupied pin: the drop replaces the feeding wire, and only when the
+      // dragged type matches what the lane carries.
+      for (const l of fed) {
+        if (!typeMatch(rl.fromSlot?.type, l.type)) continue;
+        l.updateEndpoints({ originNodeId: srcNode.id, originSlot: srcIdx });
+        replaced.push(l);
         rlDid = did = true;
-        if (pin) recordProvenance(t.node, t.slot, pin.host, pin.index, link.id);
+      }
+    } else {
+      for (const t of targets) {
+        if (!typeMatch(rl.fromSlot?.type, t.node.inputs[t.slot]?.type)) continue;
+        const link = srcNode.connect(srcIdx, t.node, t.slot, lane.out);
+        if (link) {
+          rlDid = did = true;
+          if (pin) recordProvenance(t.node, t.slot, pin.host, pin.index, link.id);
+        }
       }
     }
     for (const f of hanging) {
@@ -194,9 +219,22 @@ export function handleGateInDrop(app, lc, event, viaReroute) {
   }
   if (!did) return false;
   // Core retires floats whose terminus is the chain's LAST reroute; a float
-  // parked on the IN tooth is not, so it goes by hand.
-  for (const f of parked) {
-    if (graph.floatingLinks?.has?.(f.id)) graph.removeFloatingLink?.(f);
+  // parked on the IN tooth is not, so it goes by hand. Only on the source-
+  // dangling path: with a fed link the parked float is a second consumer of
+  // a lane that already had a source, and the replace must not eat it.
+  if (!fed.length) {
+    for (const f of parked) {
+      if (graph.floatingLinks?.has?.(f.id)) graph.removeFloatingLink?.(f);
+    }
+  }
+  // Provenance follows the gesture. The replaced wire keeps its link id, so
+  // prune() never sees the old feed die: rewrite the target's record on a
+  // pin pull, clear it on a genuine output.
+  for (const l of replaced) {
+    const t = nodeFromId(graph, l.target_id);
+    if (!t?.inputs?.[l.target_slot]) continue;
+    if (pin) recordProvenance(t, l.target_slot, pin.host, pin.index, l.id);
+    else forgetProvenance(t, l.target_slot);
   }
   // The lane's apparent source follows the gesture: a pin pull re-stamps the
   // teeth with the pulled pin; a genuine output ends the illusion instead.
