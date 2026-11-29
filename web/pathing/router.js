@@ -123,12 +123,120 @@ function clearV(x, ya, yb, rects) {
   return true
 }
 
+// Centered interval tree over one axis of the obstacle rects. stab(v) fills
+// `out` with every rect whose [lo,hi] span contains v, plus extras the caller
+// re-checks against the strict clearance test. Descent is root-to-leaf: each
+// node keeps its spanning list sorted so the containment prefix/suffix breaks
+// early. Replaces the full-rect scan per relaxed grid edge, which priced a
+// lane crossing the field at O(expansions x rects) rect tests -- measured:
+// 468ms for one long link over a 200-node workflow, and the expansion cap
+// firing outright (spline fallback) on dense synthetic fields.
+function spanTree(rects, lo, hi) {
+  const build = (idxs) => {
+    if (!idxs.length) return null
+    idxs.sort((a, b) => rects[a][lo] - rects[b][lo])
+    const center = rects[idxs[idxs.length >> 1]][lo]
+    const left = [], right = [], at = []
+    for (const i of idxs) {
+      if (rects[i][hi] < center) left.push(i)
+      else if (rects[i][lo] > center) right.push(i)
+      else at.push(i)
+    }
+    return {
+      center,
+      asc: at.sort((a, b) => rects[a][lo] - rects[b][lo]),
+      desc: [...at].sort((a, b) => rects[b][hi] - rects[a][hi]),
+      left: build(left),
+      right: build(right),
+    }
+  }
+  return { tree: build(rects.map((_, i) => i)), rects, lo, hi }
+}
+
+function stab(t, v, out) {
+  out.length = 0
+  for (let n = t.tree; n;) {
+    if (v < n.center) {
+      for (const i of n.asc) { if (t.rects[i][t.lo] > v) break; out.push(i) }
+      n = n.left
+    } else if (v > n.center) {
+      for (const i of n.desc) { if (t.rects[i][t.hi] < v) break; out.push(i) }
+      n = n.right
+    } else {
+      for (const i of n.asc) out.push(i)
+      break // children spans lie strictly left/right of v
+    }
+  }
+}
+
+// Binary heap of [f, seq, ...] entries ordered by (f, seq). The seq tie-break
+// reproduces the first-minimum linear scan's pop order exactly (measured
+// identical over interleaved pushes), so equal-cost route choices -- and
+// therefore routes -- are unchanged; only the per-pop cost is.
+function heapCmp(p, q) { return p[0] - q[0] || p[1] - q[1] }
+
+function heapPush(a, e) {
+  let k = a.length
+  a.push(e)
+  while (k > 0) {
+    const p = (k - 1) >> 1
+    if (heapCmp(a[p], a[k]) <= 0) break
+    const t = a[p]; a[p] = a[k]; a[k] = t
+    k = p
+  }
+}
+
+function heapPop(a) {
+  const top = a[0], last = a.pop()
+  if (a.length) {
+    a[0] = last
+    let k = 0
+    for (;;) {
+      const l = 2 * k + 1, r = l + 1
+      let s = k
+      if (l < a.length && heapCmp(a[l], a[s]) < 0) s = l
+      if (r < a.length && heapCmp(a[r], a[s]) < 0) s = r
+      if (s === k) break
+      const t = a[s]; a[s] = a[k]; a[k] = t
+      k = s
+    }
+  }
+  return top
+}
+
 function astar(X, Y, si, ei, rects, hard, sv, ev, enforceStart, enforceEnd) {
   const W = X.length, H = Y.length
   const id = (i, j) => j * W + i
   // State carries entry axis (0 h, 1 v, -1 start) for the bend penalty.
   const g = new Map(), from = new Map()
-  const open = [[0, si[0], si[1], -1]]
+  // Clearance tests run against interval trees over the rect spans (spanTree):
+  // the strict test is unchanged, the tree only narrows which rects it looks
+  // at. The full scan per relaxed edge is what made long links cost hundreds
+  // of milliseconds on dense graphs.
+  const yT = spanTree(rects, 1, 3)
+  const xT = spanTree(rects, 0, 2)
+  const hits = []
+  const clearHT = (y, xa, xb) => {
+    const a = Math.min(xa, xb), b = Math.max(xa, xb)
+    stab(yT, y, hits)
+    for (const k of hits) {
+      const r = rects[k]
+      if (y > r[1] + EPS && y < r[3] - EPS && b > r[0] + EPS && a < r[2] - EPS) return false
+    }
+    return true
+  }
+  const clearVT = (x, ya, yb) => {
+    const a = Math.min(ya, yb), b = Math.max(ya, yb)
+    stab(xT, x, hits)
+    for (const k of hits) {
+      const r = rects[k]
+      if (x > r[0] + EPS && x < r[2] - EPS && b > r[1] + EPS && a < r[3] - EPS) return false
+    }
+    return true
+  }
+  const open = []
+  let seq = 0
+  heapPush(open, [0, seq++, si[0], si[1], -1])
   const hCost = (i, j) => Math.abs(X[i] - X[ei[0]]) + Math.abs(Y[j] - Y[ei[1]])
   g.set(id(si[0], si[1]) * 4 + 0, 0) // axis -1 -> offset (axis+1) = 0, matching the pop
 
@@ -138,9 +246,7 @@ function astar(X, Y, si, ei, rects, hard, sv, ev, enforceStart, enforceEnd) {
   let expansions = 0
   while (open.length) {
     if (++expansions > 20000) return null
-    let bi = 0
-    for (let k = 1; k < open.length; k++) if (open[k][0] < open[bi][0]) bi = k
-    const [, i, j, axis] = open.splice(bi, 1)[0]
+    const [, , i, j, axis] = heapPop(open)
     const skey = id(i, j) * 4 + (axis + 1)
     const base = g.get(skey)
     if (i === ei[0] && j === ei[1]) {
@@ -170,7 +276,7 @@ function astar(X, Y, si, ei, rects, hard, sv, ev, enforceStart, enforceEnd) {
         if (enforceEnd && ni === ei[0] && nj === ei[1] && dx === ev[0] && dy === ev[1]) continue
       }
       const len = nax === 0 ? Math.abs(X[ni] - X[i]) : Math.abs(Y[nj] - Y[j])
-      const free = nax === 0 ? clearH(Y[j], X[i], X[ni], rects) : clearV(X[i], Y[j], Y[nj], rects)
+      const free = nax === 0 ? clearHT(Y[j], X[i], X[ni]) : clearVT(X[i], Y[j], Y[nj])
       let mult = 1
       if (!free) {
         const overNode = nax === 0 ? !clearH(Y[j], X[i], X[ni], hard) : !clearV(X[i], Y[j], Y[nj], hard)
@@ -190,7 +296,7 @@ function astar(X, Y, si, ei, rects, hard, sv, ev, enforceStart, enforceEnd) {
       if (ng < (g.get(nkey) ?? Infinity)) {
         g.set(nkey, ng)
         from.set(nkey, skey)
-        open.push([ng + hCost(ni, nj), ni, nj, nax])
+        heapPush(open, [ng + hCost(ni, nj), seq++, ni, nj, nax])
       }
     }
   }
