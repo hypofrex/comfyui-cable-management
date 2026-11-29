@@ -130,6 +130,10 @@ function gateInNear(graph, x, y, type) {
  *     new float must be added BEFORE the old one is removed: core's
  *     removeFloatingLink garbage-collects reroutes at zero links, and the old
  *     float is all that holds the teeth.
+ * A drag BORN ON A REROUTE (a tooth or a free dot) carries that reroute's
+ * upstream chain: once the lane is re-sourced, the IN tooth hangs under the
+ * dragged reroute -- core's connectToRerouteInput splice -- so the wire keeps
+ * riding the donor's ribbon instead of jumping straight from the origin node.
  * Provenance follows the GESTURE: a drag from a real output writes none (the
  * source is genuinely what the user wired; any floatfrom illusion on the lane
  * ends). A drag pulled from a PASS-THROUGH PIN records the pin as the apparent
@@ -218,6 +222,23 @@ export function handleGateInDrop(app, lc, event, viaReroute) {
     if (rlDid) settleCarriedLink(graph, rl);
   }
   if (!did) return false;
+  // Ribbon graft: a drag born on a reroute carries that reroute's upstream
+  // chain. Hang this lane's IN tooth off it -- core's connectToRerouteInput
+  // splice -- so the re-sourced wire keeps riding the donor's ribbon instead
+  // of jumping straight from the origin node. A donor chain that already
+  // passes through the lane would cycle; leave the lane's upstream alone.
+  const donor = lc.renderLinks.find((r) => r.toType === "input" && r.fromReroute)
+    ?.fromReroute;
+  if (donor) {
+    let cyc = false;
+    for (let p = donor; p; p = graph.reroutes?.get?.(p.parentId)) {
+      if (p === inR) {
+        cyc = true;
+        break;
+      }
+    }
+    if (!cyc) inR.parentId = donor.id;
+  }
   // Core retires floats whose terminus is the chain's LAST reroute; a float
   // parked on the IN tooth is not, so it goes by hand. Only on the source-
   // dangling path: with a fed link the parked float is a second consumer of
