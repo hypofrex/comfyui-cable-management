@@ -15,7 +15,7 @@
 // non-attachment is the canonical failure mode (WGIMCO-NATIVE.md section 0).
 
 import { app } from "../../scripts/app.js";
-import { beginFrame, debugRoutes, routeFor, stats } from "./pathing/registry.js";
+import { beginFrame, debugRoutes, routeFor, settleRoutes, stats } from "./pathing/registry.js";
 import { clearOverlay, combAt, drawGates, firstMatchingLane, gestureFloatingEnroll, installApi, toothOf } from "./pathing/combs.js";
 import { installGestures } from "./pathing/combgestures.js";
 import { installClipboard } from "./pathing/combclipboard.js";
@@ -430,6 +430,7 @@ window.addEventListener(
   "pointerup",
   () => {
     if (!combsOn()) return;
+    settleRoutes();
     requestAnimationFrame(() => requestAnimationFrame(() => {
       // Active graph: the canvas re-registers to the subgraph on entry, so the ROOT
       // graph's setDirtyCanvas reaches no canvas at all from inside one.

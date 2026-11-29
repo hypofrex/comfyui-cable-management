@@ -1,6 +1,7 @@
 // Route cache + obstacle snapshot + nudge orchestration. Routes recompute only when
-// their inputs change and never while the pointer is down (R6): a stale/missing route
-// falls back to core's spline, which is exactly the wanted during-drag rendering.
+// their inputs change. Links touching a node that just moved fall back to core's
+// spline for the gesture (rect diff, see recentlyMoved) and re-route on release;
+// legacy link drags hold the pointer down (R6) with the same effect.
 import { offsetStrand, route } from './router.js'
 import { measure } from './trace.js'
 import { nudgePass } from './nudge.js'
@@ -10,32 +11,78 @@ const cache = new Map() // linkId|sx|sy|ex|ey -> {key, raw, pts, m, version}
 let obstacles = []
 let version = 0
 let tick = 0 // frame counter; routeFor stamps every entry it serves
-let lastHash = ''
+let lastGateHash = ''
 let lastRouteStamp = ''
+let nodeKeys = new Map() // nodeId -> quantized rect key from the previous frame
+const movedAt = new Map() // nodeId -> ms timestamp of its last rect change
+let lastGestureMs = 0 // ms timestamp of the last known-rect movement
+let computes = 0 // route()/crossingPts() calls since load; stats() only
+
+// Wall clock, not frames: an idle canvas stops rendering (legacy renders only on
+// dirty), so a frame-counted grace window opened by mount settling could stay open
+// forever and starve the graph's first routes.
+const MOVED_MS = 130
+const dragging = () => performance.now() - lastGestureMs < MOVED_MS
+
+// The Vue-nodes drag pipeline moves nodes without setting draggingItems,
+// dragging_node, or pointer.isDown (measured), so drag detection is a rect diff:
+// a node whose rect changed within the window is "moving", whatever gesture or
+// pipeline moved it.
+function recentlyMoved(id) {
+  // Node ids are strings in the Vue frontend, link endpoint ids are numbers.
+  const t = movedAt.get(String(id))
+  return t !== undefined && performance.now() - t < MOVED_MS
+}
 
 // Called from the wrapped drawConnections, once per frame, before core renders.
 export function beginFrame(canvas) {
   const graph = canvas.graph
   if (!graph) return
   combPass(graph, canvas) // validate records, snap teeth (except held ones), rebuild index
-  let hash = ''
   const rects = []
+  const keys = new Map()
+  let moved = false // obstacle set changed: refresh rects and bump version
+  let gesture = false // a KNOWN rect moved: a drag is in progress, bail window
   for (const node of graph._nodes) {
     const r = node.boundingRect ?? [node.pos[0], node.pos[1], node.size[0], node.size[1]]
     rects.push([r[0], r[1], r[2], r[3]])
-    hash += `${node.id}|${r[0] | 0}|${r[1] | 0}|${r[2] | 0}|${r[3] | 0}|${node.flags?.collapsed ? 1 : 0};`
+    const k = `${r[0] | 0}|${r[1] | 0}|${r[2] | 0}|${r[3] | 0}|${node.flags?.collapsed ? 1 : 0}`
+    keys.set(node.id, k)
+    const prev = nodeKeys.get(node.id)
+    if (prev === undefined) {
+      // First sighting (page load, paste, new node): an obstacle change, not a
+      // drag. Opening the bail window here would defer the graph's first routes
+      // until the grace expires -- and an idle canvas renders no frames to
+      // expire it.
+      moved = true
+    } else if (prev !== k) {
+      movedAt.set(String(node.id), performance.now())
+      moved = true
+      gesture = true
+    }
   }
+  if (keys.size !== nodeKeys.size) moved = true // node removed: obstacles changed
+  nodeKeys = keys
   // Comb gate bodies obstruct like nodes (and their inflated edges are the wrap
   // lanes a flipped face needs). combPass above already snapped the geometry.
+  let ghash = ''
   for (const r of gateRects(graph)) {
     rects.push([r[0], r[1], r[2], r[3]])
-    hash += `G|${r[0] | 0}|${r[1] | 0}|${r[2] | 0}|${r[3] | 0};`
+    ghash += `G|${r[0] | 0}|${r[1] | 0}|${r[2] | 0}|${r[3] | 0};`
   }
-  if (hash !== lastHash) {
-    lastHash = hash
+  if (ghash !== lastGateHash) {
+    lastGateHash = ghash
+    moved = true
+    gesture = true
+  }
+  if (gesture) lastGestureMs = performance.now()
+  if (moved) {
     obstacles = rects
     version++
-    if (cache.size > 4096) cache.clear()
+    // The size cap must not fire mid drag: wiping the cache would also destroy the
+    // stale routes static links are serving. Nothing new is computed while moving,
+    // so deferring the clear to a settled frame loses nothing.
+    if (cache.size > 4096 && !dragging()) cache.clear()
   }
 
   // Reconcile bundles, then nudge, whenever the set of live routes changed. Routes
@@ -66,6 +113,8 @@ export function beginFrame(canvas) {
     if (keep) live.push(e)
   }
   tick++
+  const nowMs = performance.now()
+  for (const [id, t] of movedAt) if (nowMs - t >= MOVED_MS) movedAt.delete(id)
   const changed = reconcileBundles(live)
   const stamp = live.map((e) => e.key).join(';') + `#v${version}`
   if (changed || stamp !== lastRouteStamp) {
@@ -288,6 +337,11 @@ export function routeFor(canvas, linkData, pcb = true) {
   const s = linkData.startPoint, e = linkData.endPoint
   const g = canvas.graph
   const llink = g?.getLink ? g.getLink(Number(linkData.id)) : g?._links?.get?.(Number(linkData.id))
+  // Links touching a moving node render native for the gesture (perf): the drag
+  // re-keys their route every frame, so stub allocation and A* would run for them
+  // on every frame and the drop would redo the result anyway. Every other link
+  // keeps its trace. The pin memo self-corrects from the first post-drop frame.
+  if (llink && (recentlyMoved(llink.origin_id) || recentlyMoved(llink.target_id))) return null
   const sIsPin = linkData.startDirection !== 'none'
   const eIsPin = linkData.endDirection !== 'none'
   // Mixed modes: outside PCB only comb crossings become traces, and a crossing has
@@ -323,11 +377,19 @@ export function routeFor(canvas, linkData, pcb = true) {
     if (cross) {
       const key = `${linkData.id}|X${cross.comb.id}|${cross.lane}/${cross.comb.lanes.length}|${s.x | 0},${s.y | 0}|${e.x | 0},${e.y | 0}`
       const hit = cache.get(key)
-      if (hit && hit.version === version) {
+      // Mid drag the obstacle version bumps every frame; a crossing with static
+      // teeth keeps its pre-drag ribbon instead of re-solving against the moving
+      // node, and one whose teeth move falls through to native below.
+      if (hit && (hit.version === version || dragging())) {
         hit.tick = tick
         return hit.raw ? hit : null
       }
-      if (canvas.pointer?.isDown) return hit && hit.raw ? hit : null
+      // No entry to serve stale: compute once even mid gesture. An idle canvas
+      // stops rendering while the drag window is still open (mount settling),
+      // and a blanket bail here would starve a loaded graph's first routes;
+      // links that ARE moving already bailed on recentlyMoved above.
+      if (canvas.pointer?.isDown && !canvas.state?.draggingItems) return hit && hit.raw ? hit : null
+      computes++
       const raw = crossingPts(g, cross.comb, cross.lane, obstacles, clearance, version)
       const entry = raw
         ? {
@@ -396,19 +458,26 @@ export function routeFor(canvas, linkData, pcb = true) {
   }
   const key = `${linkData.id}|${s.x | 0}|${s.y | 0}|${e.x | 0}|${e.y | 0}|${stubStart}|${stubEnd}|${sDir}>${eDir}`
   const hit = cache.get(key)
-  if (hit && hit.version === version) {
+  // Mid drag the version bumps every frame because the dragged rect is an
+  // obstacle. Static links (key unchanged) serve their pre-drag route instead of
+  // re-running A* against a moving world -- on a large graph that re-solve is the
+  // per-frame lag. Everything recomputes once on the settle frame after release.
+  if (hit && (hit.version === version || dragging())) {
     hit.tick = tick
     return hit.raw ? hit : null
   }
 
-  // Endpoints or obstacles changed. Mid-gesture we do not compute (R6) -- core's
-  // spline renders until the drop invalidates the pointer state.
-  if (canvas.pointer?.isDown) return hit && hit.raw ? hit : null
+  // No entry to serve stale: compute once even mid gesture (see crossing note).
+  // A legacy LINK drag holds the pointer down (R6): core's spline renders until
+  // the drop; the Vue drag pipeline sets no pointer state, but its dragged links
+  // bail on recentlyMoved and its static links hit the stale branch above.
+  if (canvas.pointer?.isDown && !canvas.state?.draggingItems) return hit && hit.raw ? hit : null
 
   // Every link routes independently; same-pair bundles are rebuilt as ribbon strands
   // by reconcileBundles on the next beginFrame (one-frame settle).
   const pairKey = llink ? `${llink.origin_id}>${llink.target_id}` : null
 
+  computes++
   const raw = route({
     start: [s.x, s.y],
     end: [e.x, e.y],
@@ -436,8 +505,17 @@ export function routeFor(canvas, linkData, pcb = true) {
   return raw ? entry : null
 }
 
+// Release settles the routes at once: the canvas stops rendering frames once the
+// graph goes quiet, so the move grace window could only expire after some later
+// interaction. The pointerup redraw in pathing.js calls this right before forcing
+// the post-drop frame.
+export function settleRoutes() {
+  movedAt.clear()
+  lastGestureMs = 0
+}
+
 export function stats() {
-  return { cached: cache.size, obstacles: obstacles.length, version }
+  return { cached: cache.size, obstacles: obstacles.length, version, moving: movedAt.size, tick, computes }
 }
 
 export function debugRoutes() {
