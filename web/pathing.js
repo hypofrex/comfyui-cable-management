@@ -63,29 +63,43 @@ function tryPatch() {
   const prProto = Object.getPrototypeOf(c.linkRenderer.pathRenderer);
 
   const origDrawConnections = canvasProto.drawConnections;
-  canvasProto.drawConnections = function (ctx) {
-    const on = this === app.canvas;
+  // The gate frame: beginFrame prepares the routes and tooth index the frame's
+  // drawLink calls will consult, and drawGates paints over the links just drawn.
+  const gateFrame = (self, ctx, draw) => {
+    const on = self === app.canvas;
     // A throw escaping drawConnections leaves core's is_rendering flag stuck and the
     // canvas dead for the session -- same failure class as drawLink below. The comb
     // records are workflow data; nothing they contain may take the render loop down.
     if (on) {
       try {
-        beginFrame(this);
+        beginFrame(self);
       } catch (err) {
         console.warn("cablemanagement combs: beginFrame failed", err);
       }
     }
-    const r = origDrawConnections.call(this, ctx);
+    const r = draw.call(self, ctx);
     // Gates paint over the links so the pin->lane fan stays inside the body;
     // selected gates go to the overlay canvas above the node DOM instead.
     try {
-      if (on) drawGates(ctx, this.graph, this);
+      if (on) drawGates(ctx, self.graph, self);
       else clearOverlay();
     } catch (err) {
       console.warn("cablemanagement combs: gate draw failed", err);
     }
     return r;
   };
+  canvasProto.drawConnections = function (ctx) {
+    return gateFrame(this, ctx, origDrawConnections);
+  };
+  // An extension that assigns its own canvas.drawConnections (capturing the method
+  // at install time) shadows this prototype patch and the gate frame dies with it.
+  // Rebuild the instance chain so the frame brackets the real draw either way.
+  if (Object.hasOwn(c, "drawConnections")) {
+    const other = c.drawConnections;
+    c.drawConnections = function (ctx) {
+      return gateFrame(this, ctx, other);
+    };
+  }
 
   const origDrawLink = prProto.drawLink;
   prProto.drawLink = function (ctx, linkData, context) {
